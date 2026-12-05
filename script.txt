@@ -1,0 +1,345 @@
+const TABS = [
+  { id: "scan",      name: "Scan Check", desc: "ตรวจบาร์โค้ด/ออเดอร์ & ตัดยอด" },
+  { id: "data",      name: "Data",       desc: "ประวัติข้อมูล & ตารางหลัก" },
+  { id: "reserved",  name: "Reserved",   desc: "เช็กสต็อกจอง/ค้างรับ" },
+  { id: "dashboard", name: "Dashboard",  desc: "สรุปภาพรวม & กราฟ/ตัวเลข" }
+];
+
+const STAGES = [
+  { id: "read",     name: "1. อ่านข้อมูล" },
+  { id: "validate", name: "2. ตรวจเงื่อนไข" },
+  { id: "process",  name: "3. ประมวลผล" },
+  { id: "write",    name: "4. เขียน State" },
+  { id: "sync",     name: "5. ซิงก์ผลลัพธ์" }
+];
+
+const SAMPLE_PAYLOADS = [
+  { tab: "scan",      key: "ORD-1001 / SKU-A1", note: "สแกนรับเข้า" },
+  { tab: "scan",      key: "ORD-1001 / SKU-A1", note: "ยิงซ้ำข้อมูลเดิม!" },
+  { tab: "reserved",  key: "SKU-A1 (Reserved)", note: "เช็กยอดจอง" },
+  { tab: "data",      key: "ROW-BATCH-01",      note: "อัปเดตประวัติ" },
+  { tab: "dashboard", key: "SUMMARY-VIEW",      note: "คำนวณยอดรวม" }
+];
+
+const state = {
+  selectedTab: "all",
+  lockEnabled: true,
+  lockedBy: null,
+  queue: [],
+  jobs: [], // เก็บทุก job ตามลำดับการเข้า (#1, #2, ...)
+  collisions: [],
+  seq: 0,
+  sampleIdx: 0
+};
+
+const el = {
+  tabBar: document.getElementById("tab-bar"),
+  activeTabPill: document.getElementById("active-tab-pill"),
+  sysStatus: document.getElementById("sys-status"),
+  runningNow: document.getElementById("running-now"),
+  queueInfo: document.getElementById("queue-info"),
+  collisionCount: document.getElementById("collision-count"),
+  tabCards: document.getElementById("tab-cards"),
+  jobsTbody: document.getElementById("jobs-tbody"),
+  pipelineBox: document.getElementById("pipeline-box"),
+  collisionBox: document.getElementById("collision-box"),
+  logBox: document.getElementById("log-box"),
+  btnLock: document.getElementById("btn-toggle-lock")
+};
+
+function nowStr() {
+  const d = new Date();
+  return d.toTimeString().split(" ")[0] + "." + String(d.getMilliseconds()).padStart(3, "0");
+}
+
+function log(type, msg) {
+  const row = document.createElement("div");
+  row.className = `t-${type}`;
+  row.textContent = `[${nowStr()}] ${msg}`;
+  el.logBox.appendChild(row);
+  el.logBox.scrollTop = el.logBox.scrollHeight;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function getTabName(tabId) {
+  return TABS.find((t) => t.id === tabId)?.name || tabId;
+}
+
+function addCollision(job, reason) {
+  job.hasCollision = true;
+  job.collisionText = reason;
+  state.collisions.push({
+    time: nowStr(),
+    jobId: job.jobId,
+    tab: getTabName(job.tab),
+    reason
+  });
+  log("err", `ชนกัน! [${getTabName(job.tab)}] ${job.jobId} (${job.payloadKey}) -> ${reason}`);
+}
+
+function renderTabsSection() {
+  el.tabCards.innerHTML = "";
+  const visibleTabs = state.selectedTab === "all"
+    ? TABS
+    : TABS.filter((t) => t.id === state.selectedTab);
+
+  visibleTabs.forEach((tab) => {
+    const runningInTab = state.jobs.filter((j) => j.tab === tab.id && j.status === "running");
+    const queuedInTab = state.jobs.filter((j) => j.tab === tab.id && j.status === "queued");
+    const clashInTab = state.jobs.filter((j) => j.tab === tab.id && j.hasCollision);
+
+    const card = document.createElement("div");
+    card.className = "tab-card";
+    if (clashInTab.length > 0 && runningInTab.length > 0) card.classList.add("collision");
+    else if (runningInTab.length > 0) card.classList.add("running");
+
+    const currentJobText = runningInTab.length > 0
+      ? runningInTab.map((j) => `${j.jobId} (${j.payloadKey}) @ ${STAGES[j.stageIdx]?.name || "-"}`).join(", ")
+      : "ว่าง (ไม่มีงานกำลังรัน)";
+
+    card.innerHTML = `
+      <div class="tab-card-title">แท็บ: ${tab.name}</div>
+      <div class="muted-note">${tab.desc}</div>
+      <div style="margin-top:6px;">กำลังรัน: <strong>${currentJobText}</strong></div>
+      <div>รอคิวในแท็บนี้: <strong>${queuedInTab.length}</strong> | ชนสะสม: <strong class="${clashInTab.length ? "err" : "ok"}">${clashInTab.length}</strong></div>
+    `;
+    el.tabCards.appendChild(card);
+  });
+}
+
+function renderJobsTable() {
+  const rows = state.selectedTab === "all"
+    ? state.jobs
+    : state.jobs.filter((j) => j.tab === state.selectedTab);
+
+  if (rows.length === 0) {
+    el.jobsTbody.innerHTML = `<tr><td colspan="8" class="empty-row">ยังไม่มีข้อมูลในมุมมองนี้</td></tr>`;
+    return;
+  }
+
+  const now = performance.now();
+  el.jobsTbody.innerHTML = rows.map((j) => {
+    const duration = j.status === "queued"
+      ? 0
+      : Math.round((j.endedAt || now) - (j.startedAt || now));
+
+    const badgeClass =
+      j.hasCollision && j.status === "running" ? "b-collision" :
+      j.status === "running" ? "b-running" :
+      j.status === "done" ? "b-done" : "b-queued";
+
+    const statusLabel =
+      j.status === "running" ? "กำลังรันอยู่" :
+      j.status === "queued" ? "รอคิวอยู่" : "เสร็จแล้ว";
+
+    const stageLabel = j.status === "queued"
+      ? "-"
+      : (STAGES[j.stageIdx]?.name || "เสร็จสิ้น");
+
+    return `
+      <tr>
+        <td><strong>#${j.seq}</strong></td>
+        <td>${j.jobId}</td>
+        <td>${getTabName(j.tab)}</td>
+        <td>${j.payloadKey} <span class="muted-note">(${j.note})</span></td>
+        <td><span class="badge ${badgeClass}">${statusLabel}</span></td>
+        <td>${stageLabel}</td>
+        <td>${duration} ms</td>
+        <td class="${j.hasCollision ? "err" : "ok"}">${j.hasCollision ? j.collisionText : "ไม่ชน"}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderPipelineAndCollisions() {
+  const runningJobs = state.jobs.filter((j) => j.status === "running");
+
+  el.pipelineBox.innerHTML = STAGES.map((st, idx) => {
+    const atStage = runningJobs.filter((j) => j.stageIdx === idx);
+    const cls = atStage.length > 1 ? "step-chip clash" : atStage.length === 1 ? "step-chip active" : "step-chip";
+    const who = atStage.length > 0 ? ` [${atStage.map((x) => x.jobId).join(",")}]` : "";
+    return `<div class="${cls}">${st.name}${who}</div>`;
+  }).join("");
+
+  if (state.collisions.length === 0) {
+    el.collisionBox.innerHTML = `<div class="muted-note">ยังไม่พบการวิ่งชนกัน</div>`;
+  } else {
+    el.collisionBox.innerHTML = state.collisions.slice().reverse().map((c) => `
+      <div class="clash-item">
+        [${c.time}] <strong>${c.tab}</strong> • ${c.jobId}: ${c.reason}
+      </div>
+    `).join("");
+  }
+}
+
+function renderAll() {
+  const runningJobs = state.jobs.filter((j) => j.status === "running");
+  const activeClashNow = runningJobs.some((j) => j.hasCollision);
+
+  el.collisionCount.textContent = String(state.collisions.length);
+  el.collisionCount.className = "val " + (state.collisions.length > 0 ? "err" : "ok");
+  el.btnLock.textContent = `Lock Guard: ${state.lockEnabled ? "ON" : "OFF"}`;
+  el.queueInfo.textContent = `${state.lockedBy ? "Lock: " + state.lockedBy : "Unlocked"} • รอคิว: ${state.queue.length}`;
+
+  if (activeClashNow) {
+    el.sysStatus.textContent = "COLLISION (กำลังวิ่งชนกัน!)";
+    el.sysStatus.className = "val err";
+  } else if (runningJobs.length > 0) {
+    el.sysStatus.textContent = "RUNNING (กำลังทำงาน)";
+    el.sysStatus.className = "val busy";
+  } else {
+    el.sysStatus.textContent = "IDLE (พร้อมรับงาน)";
+    el.sysStatus.className = "val ok";
+  }
+
+  el.runningNow.textContent = runningJobs.length > 0
+    ? runningJobs.map((j) => `#${j.seq} ${j.jobId} (${getTabName(j.tab)})`).join(", ")
+    : "ไม่มี";
+
+  el.activeTabPill.textContent = `มุมมอง: ${state.selectedTab === "all" ? "ทุกแท็บรวม" : "แท็บ " + getTabName(state.selectedTab)}`;
+
+  renderTabsSection();
+  renderJobsTable();
+  renderPipelineAndCollisions();
+}
+
+async function runJob(job) {
+  job.status = "running";
+  job.startedAt = performance.now();
+  log("info", `เริ่มรัน #${job.seq} ${job.jobId} -> แท็บ [${getTabName(job.tab)}] ข้อมูล: ${job.payloadKey}`);
+  renderAll();
+
+  for (let i = 0; i < STAGES.length; i++) {
+    if (job.status !== "running") return;
+    job.stageIdx = i;
+
+    const sameStage = state.jobs.filter((x) => x.status === "running" && x.stageIdx === i && x.jobId !== job.jobId);
+    const sameKeyRunning = state.jobs.filter((x) => x.status === "running" && x.payloadKey === job.payloadKey && x.jobId !== job.jobId);
+
+    if (!state.lockEnabled && sameStage.length > 0) {
+      addCollision(job, `วิ่งทับขั้น "${STAGES[i].name}" พร้อมกับ ${sameStage.map((x) => x.jobId).join(", ")}`);
+    } else if (sameKeyRunning.length > 0) {
+      addCollision(job, `ข้อมูล "${job.payloadKey}" กำลังถูกแก้ซ้อนโดย ${sameKeyRunning.map((x) => x.jobId).join(", ")}`);
+    }
+
+    renderAll();
+    await sleep(280 + Math.floor(Math.random() * 240));
+  }
+
+  job.status = "done";
+  job.endedAt = performance.now();
+  log("ok", `เสร็จสิ้น #${job.seq} ${job.jobId} (${getTabName(job.tab)}) ใช้เวลา ${Math.round(job.endedAt - job.startedAt)} ms`);
+
+  if (state.lockedBy === job.jobId) {
+    state.lockedBy = null;
+  }
+
+  renderAll();
+  pumpQueue();
+}
+
+function pumpQueue() {
+  if (!state.lockEnabled) {
+    while (state.queue.length > 0) {
+      const nextJob = state.queue.shift();
+      runJob(nextJob);
+    }
+    return;
+  }
+
+  if (!state.lockedBy && state.queue.length > 0) {
+    const nextJob = state.queue.shift();
+    state.lockedBy = nextJob.jobId;
+    runJob(nextJob);
+  }
+}
+
+function createJob() {
+  state.seq += 1;
+  const sample = SAMPLE_PAYLOADS[state.sampleIdx % SAMPLE_PAYLOADS.length];
+  state.sampleIdx += 1;
+
+  const job = {
+    seq: state.seq,
+    jobId: `JOB-${String(state.seq).padStart(2, "0")}`,
+    tab: sample.tab,
+    payloadKey: sample.key,
+    note: sample.note,
+    status: "queued",
+    stageIdx: 0,
+    startedAt: null,
+    endedAt: null,
+    hasCollision: false,
+    collisionText: ""
+  };
+
+  state.jobs.push(job);
+  log("info", `รับข้อมูลลำดับ #${job.seq} (${job.jobId}) สำหรับแท็บ [${getTabName(job.tab)}]: ${job.payloadKey}`);
+
+  if (state.lockEnabled) {
+    if (!state.lockedBy) {
+      state.lockedBy = job.jobId;
+      runJob(job);
+    } else {
+      state.queue.push(job);
+      log("warn", `#${job.seq} ${job.jobId} ถูกจัดเข้าคิว รอ ${state.lockedBy}`);
+      renderAll();
+    }
+  } else {
+    const alreadyRunning = state.jobs.filter((x) => x.status === "running");
+    if (alreadyRunning.length > 0) {
+      addCollision(job, `ยิงเข้ามาแทรกขณะ ${alreadyRunning.map((x) => x.jobId).join(", ")} กำลังรัน (Lock Guard: OFF)`);
+    }
+    runJob(job);
+  }
+}
+
+// อัปเดตเวลารันแบบเรียลไทม์เฉพาะตอนที่มีงานกำลังรัน
+setInterval(() => {
+  if (state.jobs.some((j) => j.status === "running")) {
+    renderJobsTable();
+  }
+}, 100);
+
+el.tabBar.addEventListener("click", (e) => {
+  const btn = e.target.closest(".tab-btn");
+  if (!btn) return;
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  state.selectedTab = btn.dataset.tab;
+  renderAll();
+});
+
+document.getElementById("btn-run-one").addEventListener("click", () => createJob());
+
+document.getElementById("btn-run-burst").addEventListener("click", () => {
+  log("warn", "ยิง 4 ข้อมูลติดกันเพื่อดูลำดับก่อน-หลัง และการชนกัน!");
+  createJob();
+  setTimeout(() => createJob(), 60);
+  setTimeout(() => createJob(), 120);
+  setTimeout(() => createJob(), 180);
+});
+
+document.getElementById("btn-toggle-lock").addEventListener("click", () => {
+  state.lockEnabled = !state.lockEnabled;
+  log("info", `สลับ Lock Guard เป็น ${state.lockEnabled ? "ON" : "OFF"}`);
+  renderAll();
+  pumpQueue();
+});
+
+document.getElementById("btn-clear").addEventListener("click", () => {
+  state.jobs = [];
+  state.queue = [];
+  state.collisions = [];
+  state.lockedBy = null;
+  state.seq = 0;
+  el.logBox.innerHTML = "";
+  log("info", "ล้างข้อมูลและ Log ทั้งหมดแล้ว");
+  renderAll();
+});
+
+log("info", "พร้อมใช้งาน — เลือกแท็บด้านบนหรือกดรันเพื่อดูสถานะแยกตามแท็บและข้อมูลด้านใน");
+renderAll();

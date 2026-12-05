@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Backend Runtime Monitor — แยกตามแท็บ & ข้อมูลด้านใน</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="monitor">
+    <header class="top-bar">
+      <div>
+        <h1>Backend Runtime & Collision Monitor (แยกตามแท็บ)</h1>
+        <p class="sub">ดูลำดับก่อน-หลัง • งานที่กำลังรันอยู่ • สถานะแยกตามแท็บ & ข้อมูลด้านใน • จุดวิ่งชนกัน</p>
+      </div>
+      <div class="controls">
+        <button id="btn-run-one" class="btn primary">รัน 1 ข้อมูล</button>
+        <button id="btn-run-burst" class="btn warn">ยิงซ้อน 4 ข้อมูล (เทสชนกัน)</button>
+        <button id="btn-toggle-lock" class="btn ghost">Lock Guard: ON</button>
+        <button id="btn-clear" class="btn ghost">ล้าง Log</button>
+      </div>
+    </header>
+
+    <!-- แถบแท็บหลัก (Tab Bar) -->
+    <nav class="tab-bar" id="tab-bar">
+      <button class="tab-btn active" data-tab="all">ทุกแท็บรวม (All Tabs)</button>
+      <button class="tab-btn" data-tab="scan">แท็บ Scan Check</button>
+      <button class="tab-btn" data-tab="data">แท็บ Data</button>
+      <button class="tab-btn" data-tab="reserved">แท็บ Reserved</button>
+      <button class="tab-btn" data-tab="dashboard">แท็บ Dashboard</button>
+    </nav>
+
+    <!-- ภาพรวมระบบ -->
+    <section class="summary-grid">
+      <div class="card">
+        <div class="label">สถานะระบบรวม</div>
+        <div id="sys-status" class="val ok">IDLE (พร้อมรับงาน)</div>
+      </div>
+      <div class="card">
+        <div class="label">กำลังรันอยู่ตอนนี้ (Running Now)</div>
+        <div id="running-now" class="val">ไม่มี</div>
+      </div>
+      <div class="card">
+        <div class="label">ลำดับคิว / รอคิว (Queue)</div>
+        <div id="queue-info" class="val muted">ว่าง (0)</div>
+      </div>
+      <div class="card">
+        <div class="label">วิ่งชนกันสะสม (Collisions)</div>
+        <div id="collision-count" class="val">0</div>
+      </div>
+    </section>
+
+    <!-- หัวข้อที่ 1: สถานะแยกตามแท็บ -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>1. สถานะแยกตามแท็บ (Tab Status)</h2>
+        <span id="active-tab-pill" class="pill">มุมมอง: ทุกแท็บรวม</span>
+      </div>
+      <div id="tab-cards" class="tab-grid"></div>
+    </section>
+
+    <!-- หัวข้อที่ 2: ตารางข้อมูลด้านใน (ใครเข้ามาก่อน / กำลังรันอยู่ / ผ่านด่านไหน / ชนไหม) -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>2. รายการข้อมูลด้านใน (ลำดับก่อน-หลัง & สถานะปัจจุบัน)</h2>
+        <span class="pill">ดูว่าอันไหนรันก่อน / อันไหนค้างหรือกำลังรัน</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ลำดับรับ (#)</th>
+              <th>รหัส Job</th>
+              <th>แท็บเป้าหมาย</th>
+              <th>ข้อมูลด้านใน (Payload / Key)</th>
+              <th>สถานะปัจจุบัน</th>
+              <th>ขั้นที่ทำอยู่ / ล่าสุด</th>
+              <th>เวลารัน (ms)</th>
+              <th>จุดชนกัน (Collision)</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-tbody">
+            <tr>
+              <td colspan="8" class="empty-row">ยังไม่มีข้อมูลที่ถูกยิงเข้าระบบ — กดปุ่มด้านบนเพื่อทดสอบ</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- หัวข้อที่ 3: Pipeline & จุดวิ่งชนกัน + Log -->
+    <section class="split">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>3. Pipeline & จุดที่วิ่งชนกัน</h2>
+        </div>
+        <div id="pipeline-box" class="pipeline-mini"></div>
+        <div id="collision-box" class="collision-list">
+          <div class="muted-note">ยังไม่พบการวิ่งชนกัน</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>4. Trace Log (เรียงตามเวลาจริง)</h2>
+        </div>
+        <div id="log-box" class="log-box"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="./script.js"></script>
+</body>
+</html>
