@@ -1,3 +1,179 @@
+/* ==========================================================================
+ * 1. ส่วนตั้งค่า URL สำหรับดึงข้อมูลภายนอก (External Data Source Config)
+ * ========================================================================== */
+const EXTERNAL_SOURCE_CONFIG = {
+  // เปิด/ปิด การดึงข้อมูลจากภายนอกอัตโนมัติ (ตั้งเป็น true เมื่อพร้อมดึงจริง)
+  enabled: false,
+
+  // เลือกรูปแบบข้อมูลที่ปลายทางส่งกลับมา: "json" หรือ "csv"
+  // - "json": เหมาะกับ API / Google Apps Script Web App ที่คืนค่าเป็น Array ของ object หรือ { items: [...] }
+  // - "csv" : เหมาะกับ Google Sheets ที่ Publish to web เป็น .csv
+  format: "json",
+
+  // ใส่ URL ของแหล่งข้อมูลภายนอก (เช่น Web App URL หรือ CSV URL)
+  url: "",
+
+  // ระยะเวลาดึงข้อมูลซ้ำ (มิลลิวินาที) เช่น 3000 = ทุก 3 วินาที
+  pollIntervalMs: 3000,
+
+  // ป้องกันการดึงซ้ำถ้าระบบเดิมยังดึงรอบก่อนหน้าไม่เสร็จ
+  skipIfBusy: true,
+
+  // ตัวเลือกเสริมสำหรับ fetch (เช่น mode หรือ headers หากจำเป็น)
+  fetchOptions: {
+    cache: "no-store",
+  },
+};
+
+/* ==========================================================================
+ * 2. ตัวแปลงข้อมูลภายนอก -> รูปแบบที่ Monitor ใช้ (Adapter)
+ * ปรับชื่อคีย์ทางขวาให้ตรงกับโครงสร้างข้อมูลจริงในชีตหรือระบบของคุณ
+ * ========================================================================== */
+function normalizeExternalRecord(raw, index = 0) {
+  return {
+    jobId: raw.jobId || raw.job_id || raw.id || `EXT-${index + 1}`,
+    tab: raw.tab || raw.targetTab || raw.sheet || "Scan Check",
+    payloadKey:
+      raw.payloadKey ||
+      raw.payload_key ||
+      raw.key ||
+      raw.orderId ||
+      `ITEM-${index + 1}`,
+    stage: raw.stage || raw.step || "1. อ่านข้อมูล",
+    status: raw.status || "กำลังรัน", // เช่น "กำลังรัน", "เสร็จแล้ว", "รอคิว", "ชนกัน"
+    durationMs: Number(raw.durationMs || raw.duration_ms || raw.ms || 0),
+    collision: Boolean(raw.collision || raw.isCollision || raw.conflict),
+    message: raw.message || raw.note || raw.detail || "",
+    timestamp: raw.timestamp || raw.time || new Date().toISOString(),
+  };
+}
+
+function parseSimpleCsv(csvText) {
+  const lines = csvText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return [];
+
+  const splitCsvRow = (row) => {
+    const result = [];
+    let current = "";
+    let inQuotes = false;
+    for (let i = 0; i < row.length; i++) {
+      const ch = row[i];
+      if (ch === '"') {
+        if (inQuotes && row[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === "," && !inQuotes) {
+        result.push(current.trim());
+        current = "";
+      } else {
+        current += ch;
+      }
+    }
+    result.push(current.trim());
+    return result;
+  };
+
+  const headers = splitCsvRow(lines[0]).map((h) => h.replace(/^"|"$/g, ""));
+  return lines.slice(1).map((line) => {
+    const cols = splitCsvRow(line).map((c) => c.replace(/^"|"$/g, ""));
+    const obj = {};
+    headers.forEach((h, idx) => {
+      obj[h] = cols[idx] ?? "";
+    });
+    return obj;
+  });
+}
+
+/* ==========================================================================
+ * 3. ฟังก์ชันดึงข้อมูลจากภายนอก (External Poller)
+ * ========================================================================== */
+const ExternalDataPoller = {
+  timerId: null,
+  isFetching: false,
+
+  async fetchOnce() {
+    if (!EXTERNAL_SOURCE_CONFIG.enabled || !EXTERNAL_SOURCE_CONFIG.url) {
+      return;
+    }
+    if (EXTERNAL_SOURCE_CONFIG.skipIfBusy && this.isFetching) {
+      return;
+    }
+
+    this.isFetching = true;
+    try {
+      const response = await fetch(
+        EXTERNAL_SOURCE_CONFIG.url,
+        EXTERNAL_SOURCE_CONFIG.fetchOptions
+      );
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} ${response.statusText}`);
+      }
+
+      let rawItems = [];
+      if (EXTERNAL_SOURCE_CONFIG.format === "csv") {
+        const csvText = await response.text();
+        rawItems = parseSimpleCsv(csvText);
+      } else {
+        const jsonData = await response.json();
+        rawItems = Array.isArray(jsonData)
+          ? jsonData
+          : Array.isArray(jsonData.items)
+          ? jsonData.items
+          : Array.isArray(jsonData.data)
+          ? jsonData.data
+          : [];
+      }
+
+      const normalizedItems = rawItems.map((item, idx) =>
+        normalizeExternalRecord(item, idx)
+      );
+
+      // เชื่อมต่อกับฟังก์ชันอัปเดตหน้าจอของ Monitor ที่มีอยู่ใน script.js
+      if (typeof window.ingestExternalRecords === "function") {
+        window.ingestExternalRecords(normalizedItems);
+      } else if (typeof window.onExternalDataLoaded === "function") {
+        window.onExternalDataLoaded(normalizedItems);
+      } else {
+        console.log("[ExternalDataPoller] โหลดข้อมูลแล้ว:", normalizedItems);
+      }
+    } catch (err) {
+      console.error("[ExternalDataPoller] ดึงข้อมูลไม่สำเร็จ:", err);
+      if (typeof window.appendTraceLog === "function") {
+        window.appendTraceLog(`ดึงข้อมูลภายนอกไม่สำเร็จ: ${err.message}`);
+      }
+    } finally {
+      this.isFetching = false;
+    }
+  },
+
+  start() {
+    this.stop();
+    if (!EXTERNAL_SOURCE_CONFIG.enabled || !EXTERNAL_SOURCE_CONFIG.url) return;
+    this.fetchOnce();
+    this.timerId = setInterval(() => {
+      this.fetchOnce();
+    }, Math.max(1000, Number(EXTERNAL_SOURCE_CONFIG.pollIntervalMs) || 3000));
+  },
+
+  stop() {
+    if (this.timerId) {
+      clearInterval(this.timerId);
+      this.timerId = null;
+    }
+  },
+};
+
+window.addEventListener("DOMContentLoaded", () => {
+  if (EXTERNAL_SOURCE_CONFIG.enabled && EXTERNAL_SOURCE_CONFIG.url) {
+    ExternalDataPoller.start();
+  }
+});
 const TABS = [
   { id: "scan",      name: "Scan Check", desc: "ตรวจบาร์โค้ด/ออเดอร์ & ตัดยอด" },
   { id: "data",      name: "Data",       desc: "ประวัติข้อมูล & ตารางหลัก" },
